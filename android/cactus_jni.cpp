@@ -1,10 +1,15 @@
 #include <jni.h>
+#include <string>
+#include <vector>
 #include "cactus_engine.h"
+#include "jni_utf8.h"
 
 struct TokenCallbackContext {
     JavaVM* jvm;
     jobject callback;
     jmethodID method;
+    cactus_jni_utf8::StreamDecoder decoder{};
+    uint32_t last_token_id = 0;
 };
 
 struct LogCallbackContext {
@@ -15,8 +20,52 @@ struct LogCallbackContext {
 
 static LogCallbackContext* g_log_callback_ctx = nullptr;
 
+// Java strings are built from UTF-16 and read back as UTF-16, never through JNI's modified UTF-8
+// (see jni_utf8.h for why).
+static jstring new_jstring(JNIEnv* env, const std::u16string& s) {
+    return env->NewString(reinterpret_cast<const jchar*>(s.data()), static_cast<jsize>(s.size()));
+}
+
+static jstring new_jstring_utf8(JNIEnv* env, const char* s) {
+    if (!s) return nullptr;
+    return new_jstring(env, cactus_jni_utf8::utf8_to_utf16(std::string(s)));
+}
+
+static std::string jstring_to_utf8(JNIEnv* env, jstring s) {
+    jsize len = env->GetStringLength(s);
+    const jchar* chars = env->GetStringChars(s, nullptr);
+    if (!chars) return std::string();
+    std::string out = cactus_jni_utf8::utf16_to_utf8(reinterpret_cast<const char16_t*>(chars), static_cast<size_t>(len));
+    env->ReleaseStringChars(s, chars);
+    return out;
+}
+
+// A jstring argument as standard UTF-8; c_str() is null when the jstring is null.
+class JStringUtf8 {
+public:
+    JStringUtf8(JNIEnv* env, jstring s) : valid_(s != nullptr) {
+        if (s) value_ = jstring_to_utf8(env, s);
+    }
+    const char* c_str() const { return valid_ ? value_.c_str() : nullptr; }
+
+private:
+    bool valid_;
+    std::string value_;
+};
+
 extern "C" {
 
+static void deliver_token(JNIEnv* env, TokenCallbackContext* ctx, const std::u16string& text, uint32_t token_id) {
+    jstring jtoken = new_jstring(env, text);
+    if (!jtoken) { env->ExceptionClear(); return; }
+    env->CallVoidMethod(ctx->callback, ctx->method, jtoken, static_cast<jint>(token_id));
+    if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+    env->DeleteLocalRef(jtoken);
+}
+
+// Each token's text is decoded on its own, so a character whose UTF-8 bytes span two tokens
+// arrives in two halves. The decoder holds an unfinished tail until the token that completes it;
+// that token's callback carries the whole character and the holding token's callback gets "".
 static void token_callback_bridge(const char* token, uint32_t token_id, void* user_data) {
     auto* ctx = static_cast<TokenCallbackContext*>(user_data);
     JNIEnv* env = nullptr;
@@ -27,11 +76,15 @@ static void token_callback_bridge(const char* token, uint32_t token_id, void* us
         attached = true;
     }
     if (!env) return;
-    jstring jtoken = token ? env->NewStringUTF(token) : nullptr;
-    env->CallVoidMethod(ctx->callback, ctx->method, jtoken, static_cast<jint>(token_id));
-    if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
-    if (jtoken) env->DeleteLocalRef(jtoken);
+    ctx->last_token_id = token_id;
+    deliver_token(env, ctx, ctx->decoder.push(token), token_id);
     if (attached) ctx->jvm->DetachCurrentThread();
+}
+
+// Called once generation has returned: an unfinished tail left at the end comes out as U+FFFD.
+static void finish_token_stream(JNIEnv* env, TokenCallbackContext* ctx) {
+    if (!ctx || !ctx->decoder.has_pending()) return;
+    deliver_token(env, ctx, ctx->decoder.finish(), ctx->last_token_id);
 }
 
 static void log_callback_bridge(int level, const char* component, const char* message, void* user_data) {
@@ -44,8 +97,8 @@ static void log_callback_bridge(int level, const char* component, const char* me
         attached = true;
     }
     if (!env) return;
-    jstring jcomponent = component ? env->NewStringUTF(component) : nullptr;
-    jstring jmessage = message ? env->NewStringUTF(message) : nullptr;
+    jstring jcomponent = new_jstring_utf8(env, component);
+    jstring jmessage = new_jstring_utf8(env, message);
     env->CallVoidMethod(ctx->callback, ctx->method, static_cast<jint>(level), jcomponent, jmessage);
     if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
     if (jcomponent) env->DeleteLocalRef(jcomponent);
@@ -59,11 +112,11 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) {
 
 JNIEXPORT jlong JNICALL
 Java_com_cactus_CactusJNI_nativeInit(JNIEnv* env, jobject, jstring modelPath, jstring corpusDir, jboolean cacheIndex) {
-    const char* path = env->GetStringUTFChars(modelPath, nullptr);
-    const char* corpus = corpusDir ? env->GetStringUTFChars(corpusDir, nullptr) : nullptr;
+    JStringUtf8 pathUtf8(env, modelPath);
+    const char* path = pathUtf8.c_str();
+    JStringUtf8 corpusUtf8(env, corpusDir);
+    const char* corpus = corpusUtf8.c_str();
     jlong handle = reinterpret_cast<jlong>(cactus_init(path, corpus, cacheIndex == JNI_TRUE));
-    env->ReleaseStringUTFChars(modelPath, path);
-    if (corpus) env->ReleaseStringUTFChars(corpusDir, corpus);
     return handle;
 }
 
@@ -87,9 +140,12 @@ Java_com_cactus_CactusJNI_nativeComplete(JNIEnv* env, jobject, jlong handle,
                                           jstring messagesJson, jbyteArray responseBuffer,
                                           jstring optionsJson, jstring toolsJson,
                                           jobject callback, jbyteArray pcmData) {
-    const char* messages = env->GetStringUTFChars(messagesJson, nullptr);
-    const char* options = optionsJson ? env->GetStringUTFChars(optionsJson, nullptr) : nullptr;
-    const char* tools = toolsJson ? env->GetStringUTFChars(toolsJson, nullptr) : nullptr;
+    JStringUtf8 messagesUtf8(env, messagesJson);
+    const char* messages = messagesUtf8.c_str();
+    JStringUtf8 optionsUtf8(env, optionsJson);
+    const char* options = optionsUtf8.c_str();
+    JStringUtf8 toolsUtf8(env, toolsJson);
+    const char* tools = toolsUtf8.c_str();
 
     jsize bufSize = env->GetArrayLength(responseBuffer);
     jbyte* buf = env->GetByteArrayElements(responseBuffer, nullptr);
@@ -119,12 +175,10 @@ Java_com_cactus_CactusJNI_nativeComplete(JNIEnv* env, jobject, jlong handle,
         reinterpret_cast<const uint8_t*>(pcmBytes), pcmSize
     );
 
+    finish_token_stream(env, ctx);
     if (ctx) { env->DeleteGlobalRef(ctx->callback); delete ctx; }
     env->ReleaseByteArrayElements(responseBuffer, buf, 0);
     if (pcmBytes) env->ReleaseByteArrayElements(pcmData, pcmBytes, JNI_ABORT);
-    env->ReleaseStringUTFChars(messagesJson, messages);
-    if (options) env->ReleaseStringUTFChars(optionsJson, options);
-    if (tools) env->ReleaseStringUTFChars(toolsJson, tools);
 
     return result;
 }
@@ -134,9 +188,12 @@ Java_com_cactus_CactusJNI_nativePrefill(JNIEnv* env, jobject, jlong handle,
                                          jstring messagesJson, jbyteArray responseBuffer,
                                          jstring optionsJson, jstring toolsJson,
                                          jbyteArray pcmData) {
-    const char* messages = env->GetStringUTFChars(messagesJson, nullptr);
-    const char* options = optionsJson ? env->GetStringUTFChars(optionsJson, nullptr) : nullptr;
-    const char* tools = toolsJson ? env->GetStringUTFChars(toolsJson, nullptr) : nullptr;
+    JStringUtf8 messagesUtf8(env, messagesJson);
+    const char* messages = messagesUtf8.c_str();
+    JStringUtf8 optionsUtf8(env, optionsJson);
+    const char* options = optionsUtf8.c_str();
+    JStringUtf8 toolsUtf8(env, toolsJson);
+    const char* tools = toolsUtf8.c_str();
 
     jsize bufSize = env->GetArrayLength(responseBuffer);
     jbyte* buf = env->GetByteArrayElements(responseBuffer, nullptr);
@@ -157,9 +214,6 @@ Java_com_cactus_CactusJNI_nativePrefill(JNIEnv* env, jobject, jlong handle,
 
     env->ReleaseByteArrayElements(responseBuffer, buf, 0);
     if (pcmBytes) env->ReleaseByteArrayElements(pcmData, pcmBytes, JNI_ABORT);
-    env->ReleaseStringUTFChars(messagesJson, messages);
-    if (options) env->ReleaseStringUTFChars(optionsJson, options);
-    if (tools) env->ReleaseStringUTFChars(toolsJson, tools);
 
     return result;
 }
@@ -167,7 +221,8 @@ Java_com_cactus_CactusJNI_nativePrefill(JNIEnv* env, jobject, jlong handle,
 JNIEXPORT jint JNICALL
 Java_com_cactus_CactusJNI_nativeTokenize(JNIEnv* env, jobject, jlong handle,
                                           jstring text, jintArray tokenBuffer, jlongArray outTokenLen) {
-    const char* textStr = env->GetStringUTFChars(text, nullptr);
+    JStringUtf8 textStrUtf8(env, text);
+    const char* textStr = textStrUtf8.c_str();
     jsize bufLen = env->GetArrayLength(tokenBuffer);
     jint* tokens = env->GetIntArrayElements(tokenBuffer, nullptr);
     size_t tokenLen = 0;
@@ -181,7 +236,6 @@ Java_com_cactus_CactusJNI_nativeTokenize(JNIEnv* env, jobject, jlong handle,
     );
 
     env->ReleaseIntArrayElements(tokenBuffer, tokens, 0);
-    env->ReleaseStringUTFChars(text, textStr);
 
     jlong len = static_cast<jlong>(tokenLen);
     env->SetLongArrayRegion(outTokenLen, 0, 1, &len);
@@ -221,9 +275,12 @@ Java_com_cactus_CactusJNI_nativeTranscribe(JNIEnv* env, jobject, jlong handle,
                                             jbyteArray responseBuffer,
                                             jstring optionsJson, jobject callback,
                                             jbyteArray pcmData) {
-    const char* path = audioPath ? env->GetStringUTFChars(audioPath, nullptr) : nullptr;
-    const char* promptStr = env->GetStringUTFChars(prompt, nullptr);
-    const char* options = optionsJson ? env->GetStringUTFChars(optionsJson, nullptr) : nullptr;
+    JStringUtf8 pathUtf8(env, audioPath);
+    const char* path = pathUtf8.c_str();
+    JStringUtf8 promptStrUtf8(env, prompt);
+    const char* promptStr = promptStrUtf8.c_str();
+    JStringUtf8 optionsUtf8(env, optionsJson);
+    const char* options = optionsUtf8.c_str();
 
     jsize bufSize = env->GetArrayLength(responseBuffer);
     jbyte* buf = env->GetByteArrayElements(responseBuffer, nullptr);
@@ -254,12 +311,10 @@ Java_com_cactus_CactusJNI_nativeTranscribe(JNIEnv* env, jobject, jlong handle,
         reinterpret_cast<const uint8_t*>(pcmBytes), pcmSize
     );
 
+    finish_token_stream(env, ctx);
     if (ctx) { env->DeleteGlobalRef(ctx->callback); delete ctx; }
     env->ReleaseByteArrayElements(responseBuffer, buf, 0);
     if (pcmBytes) env->ReleaseByteArrayElements(pcmData, pcmBytes, JNI_ABORT);
-    if (path) env->ReleaseStringUTFChars(audioPath, path);
-    env->ReleaseStringUTFChars(prompt, promptStr);
-    if (options) env->ReleaseStringUTFChars(optionsJson, options);
 
     return result;
 }
@@ -267,10 +322,10 @@ Java_com_cactus_CactusJNI_nativeTranscribe(JNIEnv* env, jobject, jlong handle,
 JNIEXPORT jlong JNICALL
 Java_com_cactus_CactusJNI_nativeStreamTranscribeStart(JNIEnv* env, jobject, jlong handle,
                                                       jstring optionsJson) {
-    const char* options = optionsJson ? env->GetStringUTFChars(optionsJson, nullptr) : nullptr;
+    JStringUtf8 optionsUtf8(env, optionsJson);
+    const char* options = optionsUtf8.c_str();
     cactus_stream_transcribe_t stream = cactus_stream_transcribe_start(
         reinterpret_cast<cactus_model_t>(handle), options);
-    if (options) env->ReleaseStringUTFChars(optionsJson, options);
     return reinterpret_cast<jlong>(stream);
 }
 
@@ -316,7 +371,8 @@ JNIEXPORT jint JNICALL
 Java_com_cactus_CactusJNI_nativeEmbed(JNIEnv* env, jobject, jlong handle,
                                        jstring text, jfloatArray embeddingsBuffer,
                                        jlongArray outEmbeddingDim, jboolean normalize) {
-    const char* textStr = env->GetStringUTFChars(text, nullptr);
+    JStringUtf8 textStrUtf8(env, text);
+    const char* textStr = textStrUtf8.c_str();
     jsize bufSize = env->GetArrayLength(embeddingsBuffer);
     jfloat* buf = env->GetFloatArrayElements(embeddingsBuffer, nullptr);
     size_t embeddingDim = 0;
@@ -328,7 +384,6 @@ Java_com_cactus_CactusJNI_nativeEmbed(JNIEnv* env, jobject, jlong handle,
     );
 
     env->ReleaseFloatArrayElements(embeddingsBuffer, buf, 0);
-    env->ReleaseStringUTFChars(text, textStr);
 
     jlong dim = static_cast<jlong>(embeddingDim);
     env->SetLongArrayRegion(outEmbeddingDim, 0, 1, &dim);
@@ -340,7 +395,8 @@ JNIEXPORT jint JNICALL
 Java_com_cactus_CactusJNI_nativeImageEmbed(JNIEnv* env, jobject, jlong handle,
                                             jstring imagePath, jfloatArray embeddingsBuffer,
                                             jlongArray outEmbeddingDim) {
-    const char* path = env->GetStringUTFChars(imagePath, nullptr);
+    JStringUtf8 pathUtf8(env, imagePath);
+    const char* path = pathUtf8.c_str();
     jsize bufSize = env->GetArrayLength(embeddingsBuffer);
     jfloat* buf = env->GetFloatArrayElements(embeddingsBuffer, nullptr);
     size_t embeddingDim = 0;
@@ -351,7 +407,6 @@ Java_com_cactus_CactusJNI_nativeImageEmbed(JNIEnv* env, jobject, jlong handle,
     );
 
     env->ReleaseFloatArrayElements(embeddingsBuffer, buf, 0);
-    env->ReleaseStringUTFChars(imagePath, path);
 
     jlong dim = static_cast<jlong>(embeddingDim);
     env->SetLongArrayRegion(outEmbeddingDim, 0, 1, &dim);
@@ -363,7 +418,8 @@ JNIEXPORT jint JNICALL
 Java_com_cactus_CactusJNI_nativeAudioEmbed(JNIEnv* env, jobject, jlong handle,
                                             jstring audioPath, jfloatArray embeddingsBuffer,
                                             jlongArray outEmbeddingDim) {
-    const char* path = env->GetStringUTFChars(audioPath, nullptr);
+    JStringUtf8 pathUtf8(env, audioPath);
+    const char* path = pathUtf8.c_str();
     jsize bufSize = env->GetArrayLength(embeddingsBuffer);
     jfloat* buf = env->GetFloatArrayElements(embeddingsBuffer, nullptr);
     size_t embeddingDim = 0;
@@ -374,7 +430,6 @@ Java_com_cactus_CactusJNI_nativeAudioEmbed(JNIEnv* env, jobject, jlong handle,
     );
 
     env->ReleaseFloatArrayElements(embeddingsBuffer, buf, 0);
-    env->ReleaseStringUTFChars(audioPath, path);
 
     jlong dim = static_cast<jlong>(embeddingDim);
     env->SetLongArrayRegion(outEmbeddingDim, 0, 1, &dim);
@@ -385,7 +440,8 @@ Java_com_cactus_CactusJNI_nativeAudioEmbed(JNIEnv* env, jobject, jlong handle,
 JNIEXPORT jint JNICALL
 Java_com_cactus_CactusJNI_nativeRagQuery(JNIEnv* env, jobject, jlong handle,
                                           jstring query, jbyteArray responseBuffer, jlong topK) {
-    const char* queryStr = env->GetStringUTFChars(query, nullptr);
+    JStringUtf8 queryStrUtf8(env, query);
+    const char* queryStr = queryStrUtf8.c_str();
     jsize bufSize = env->GetArrayLength(responseBuffer);
     jbyte* buf = env->GetByteArrayElements(responseBuffer, nullptr);
 
@@ -396,16 +452,15 @@ Java_com_cactus_CactusJNI_nativeRagQuery(JNIEnv* env, jobject, jlong handle,
     );
 
     env->ReleaseByteArrayElements(responseBuffer, buf, 0);
-    env->ReleaseStringUTFChars(query, queryStr);
 
     return result;
 }
 
 JNIEXPORT jlong JNICALL
 Java_com_cactus_CactusJNI_nativeIndexInit(JNIEnv* env, jobject, jstring indexDir, jlong embeddingDim) {
-    const char* dir = env->GetStringUTFChars(indexDir, nullptr);
+    JStringUtf8 dirUtf8(env, indexDir);
+    const char* dir = dirUtf8.c_str();
     jlong handle = reinterpret_cast<jlong>(cactus_index_init(dir, static_cast<size_t>(embeddingDim)));
-    env->ReleaseStringUTFChars(indexDir, dir);
     return handle;
 }
 
@@ -423,17 +478,21 @@ Java_com_cactus_CactusJNI_nativeIndexAdd(JNIEnv* env, jobject, jlong handle,
     jstring* docStrings = new jstring[count];
     jstring* metaStrings = new jstring[count];
     jfloatArray* embArrays = new jfloatArray[count];
+    std::vector<std::string> docUtf8(count);
+    std::vector<std::string> metaUtf8(count);
 
     jsize acquired = 0;
     for (jsize i = 0; i < count; i++) {
         docStrings[i] = static_cast<jstring>(env->GetObjectArrayElement(documents, i));
         if (!docStrings[i]) break;
-        docPtrs[i] = env->GetStringUTFChars(docStrings[i], nullptr);
+        docUtf8[i] = jstring_to_utf8(env, docStrings[i]);
+        docPtrs[i] = docUtf8[i].c_str();
 
         if (metadatas) {
             metaStrings[i] = static_cast<jstring>(env->GetObjectArrayElement(metadatas, i));
-            if (!metaStrings[i]) { env->ReleaseStringUTFChars(docStrings[i], docPtrs[i]); env->DeleteLocalRef(docStrings[i]); break; }
-            metaPtrs[i] = env->GetStringUTFChars(metaStrings[i], nullptr);
+            if (!metaStrings[i]) { env->DeleteLocalRef(docStrings[i]); break; }
+            metaUtf8[i] = jstring_to_utf8(env, metaStrings[i]);
+            metaPtrs[i] = metaUtf8[i].c_str();
         } else {
             metaStrings[i] = nullptr;
             metaPtrs[i] = nullptr;
@@ -441,8 +500,8 @@ Java_com_cactus_CactusJNI_nativeIndexAdd(JNIEnv* env, jobject, jlong handle,
 
         embArrays[i] = static_cast<jfloatArray>(env->GetObjectArrayElement(embeddings, i));
         if (!embArrays[i]) {
-            env->ReleaseStringUTFChars(docStrings[i], docPtrs[i]); env->DeleteLocalRef(docStrings[i]);
-            if (metaStrings[i]) { env->ReleaseStringUTFChars(metaStrings[i], metaPtrs[i]); env->DeleteLocalRef(metaStrings[i]); }
+            env->DeleteLocalRef(docStrings[i]);
+            if (metaStrings[i]) env->DeleteLocalRef(metaStrings[i]);
             break;
         }
         embPtrs[i] = env->GetFloatArrayElements(embArrays[i], nullptr);
@@ -463,9 +522,8 @@ Java_com_cactus_CactusJNI_nativeIndexAdd(JNIEnv* env, jobject, jlong handle,
     }
 
     for (jsize i = 0; i < acquired; i++) {
-        env->ReleaseStringUTFChars(docStrings[i], docPtrs[i]);
         env->DeleteLocalRef(docStrings[i]);
-        if (metaStrings[i]) { env->ReleaseStringUTFChars(metaStrings[i], metaPtrs[i]); env->DeleteLocalRef(metaStrings[i]); }
+        if (metaStrings[i]) env->DeleteLocalRef(metaStrings[i]);
         env->ReleaseFloatArrayElements(embArrays[i], const_cast<jfloat*>(embPtrs[i]), JNI_ABORT);
         env->DeleteLocalRef(embArrays[i]);
     }
@@ -596,7 +654,8 @@ Java_com_cactus_CactusJNI_nativeIndexQuery(JNIEnv* env, jobject, jlong handle,
                                             jobjectArray idBuffers, jlongArray idBufferSizes,
                                             jobjectArray scoreBuffers, jlongArray scoreBufferSizes) {
     jsize embCount = env->GetArrayLength(embeddings);
-    const char* options = optionsJson ? env->GetStringUTFChars(optionsJson, nullptr) : nullptr;
+    JStringUtf8 optionsUtf8(env, optionsJson);
+    const char* options = optionsUtf8.c_str();
 
     const float** embPtrs = new const float*[embCount];
     jfloatArray* embArrays = new jfloatArray[embCount];
@@ -662,7 +721,6 @@ Java_com_cactus_CactusJNI_nativeIndexQuery(JNIEnv* env, jobject, jlong handle,
 
     env->ReleaseLongArrayElements(idBufferSizes, idSizesIn, 0);
     env->ReleaseLongArrayElements(scoreBufferSizes, scoreSizesIn, 0);
-    if (options) env->ReleaseStringUTFChars(optionsJson, options);
 
     delete[] embPtrs;
     delete[] embArrays;
@@ -688,7 +746,7 @@ Java_com_cactus_CactusJNI_nativeIndexDestroy(JNIEnv*, jobject, jlong handle) {
 
 JNIEXPORT jstring JNICALL
 Java_com_cactus_CactusJNI_nativeGetLastError(JNIEnv* env, jobject) {
-    return env->NewStringUTF(cactus_get_last_error());
+    return new_jstring_utf8(env, cactus_get_last_error());
 }
 
 JNIEXPORT void JNICALL
@@ -723,13 +781,13 @@ Java_com_cactus_CactusJNI_nativeLogSetCallback(JNIEnv* env, jobject, jobject cal
 JNIEXPORT void JNICALL
 Java_com_cactus_CactusJNI_nativeSetTelemetryEnvironment(JNIEnv* env, jobject,
                                                           jstring framework, jstring cacheLocation, jstring version) {
-    const char* fw = framework ? env->GetStringUTFChars(framework, nullptr) : nullptr;
-    const char* cache = cacheLocation ? env->GetStringUTFChars(cacheLocation, nullptr) : nullptr;
-    const char* ver = version ? env->GetStringUTFChars(version, nullptr) : nullptr;
+    JStringUtf8 fwUtf8(env, framework);
+    const char* fw = fwUtf8.c_str();
+    JStringUtf8 cacheUtf8(env, cacheLocation);
+    const char* cache = cacheUtf8.c_str();
+    JStringUtf8 verUtf8(env, version);
+    const char* ver = verUtf8.c_str();
     cactus_set_telemetry_environment(fw, cache, ver);
-    if (fw) env->ReleaseStringUTFChars(framework, fw);
-    if (cache) env->ReleaseStringUTFChars(cacheLocation, cache);
-    if (ver) env->ReleaseStringUTFChars(version, ver);
 }
 
 JNIEXPORT void JNICALL
@@ -738,9 +796,9 @@ Java_com_cactus_CactusJNI_nativeSetAppId(JNIEnv* env, jobject, jstring appId) {
         cactus_set_app_id(nullptr);
         return;
     }
-    const char* id = env->GetStringUTFChars(appId, nullptr);
+    JStringUtf8 idUtf8(env, appId);
+    const char* id = idUtf8.c_str();
     cactus_set_app_id(id);
-    env->ReleaseStringUTFChars(appId, id);
 }
 
 JNIEXPORT void JNICALL
