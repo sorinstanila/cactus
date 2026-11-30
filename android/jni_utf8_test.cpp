@@ -1,4 +1,5 @@
-// Host test for jni_utf8.h:  c++ -std=c++20 -Wall -Wextra -o /tmp/jni_utf8_test android/jni_utf8_test.cpp && /tmp/jni_utf8_test
+// Host test for jni_utf8.h. Built as test_jni_utf8 by cactus-engine/tests/CMakeLists.txt and run in CI
+// (.github/workflows/cpp.yml); standalone: c++ -std=c++20 -Wall -Wextra -o /tmp/t android/jni_utf8_test.cpp && /tmp/t
 
 #include "jni_utf8.h"
 

@@ -3,12 +3,22 @@ name: Unit Tests
 on:
   pull_request:
     paths:
+      - cactus-engine/src/bpe.cpp
+      - cactus-engine/tests/test_bpe.cpp
+      - cactus-engine/tests/CMakeLists.txt
+      - android/jni_utf8.h
+      - android/jni_utf8_test.cpp
       - cactus-kernels/**
       - cactus-graph/**
       - .github/workflows/cpp.yml
   push:
     branches: [main]
     paths:
+      - cactus-engine/src/bpe.cpp
+      - cactus-engine/tests/test_bpe.cpp
+      - cactus-engine/tests/CMakeLists.txt
+      - android/jni_utf8.h
+      - android/jni_utf8_test.cpp
       - cactus-kernels/**
       - cactus-graph/**
       - .github/workflows/cpp.yml
@@ -40,3 +50,27 @@ jobs:
         run: bash cactus-kernels/test.sh
       - name: Run graph tests
         run: bash cactus-graph/test.sh
+
+  # Model-free engine tests: byte-level BPE table and the Android JNI's UTF-8 helpers.
+  tokenizer-and-jni-utf8-tests:
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            deps: brew install ccache
+          - os: ubuntu-24.04-arm
+            deps: sudo apt-get update && sudo apt-get install -y cmake build-essential libcurl4-openssl-dev ccache
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ${{ matrix.deps }}
+      - name: Build
+        run: |
+          cmake -S cactus-engine/tests -B build-engine-tests -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-engine-tests --target test_bpe test_jni_utf8 -j 4
+      - name: Run BPE tests
+        run: ./build-engine-tests/test_bpe
+      - name: Run JNI UTF-8 tests
+        run: ./build-engine-tests/test_jni_utf8

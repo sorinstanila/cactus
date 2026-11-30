@@ -21,6 +21,9 @@ foreach(TEST_FILE ${TEST_SOURCES})
     target_link_libraries(${TEST_NAME} PRIVATE cactus_engine)
 endforeach()
 
+# Host test for the Android JNI's UTF-8 <-> UTF-16 helpers (header only, no engine needed).
+add_executable(test_jni_utf8 ${CMAKE_CURRENT_SOURCE_DIR}/../../android/jni_utf8_test.cpp)
+
 if(TARGET test_curl AND EXISTS "${CACTUS_CURL_ROOT}/include/curl/curl.h")
     target_include_directories(test_curl PRIVATE "${CACTUS_CURL_ROOT}/include")
 endif()
