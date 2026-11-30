@@ -34,7 +34,7 @@ static jstring new_jstring_utf8(JNIEnv* env, const char* s) {
 static std::string jstring_to_utf8(JNIEnv* env, jstring s) {
     jsize len = env->GetStringLength(s);
     const jchar* chars = env->GetStringChars(s, nullptr);
-    if (!chars) return std::string();
+    if (!chars) { env->ExceptionClear(); return std::string(); }  // out of memory: pass "" on
     std::string out = cactus_jni_utf8::utf16_to_utf8(reinterpret_cast<const char16_t*>(chars), static_cast<size_t>(len));
     env->ReleaseStringChars(s, chars);
     return out;
