@@ -9,7 +9,6 @@ struct TokenCallbackContext {
     jobject callback;
     jmethodID method;
     cactus_jni_utf8::StreamDecoder decoder{};
-    uint32_t last_token_id = 0;
 };
 
 struct LogCallbackContext {
@@ -31,16 +30,20 @@ static jstring new_jstring_utf8(JNIEnv* env, const char* s) {
     return new_jstring(env, cactus_jni_utf8::utf8_to_utf16(std::string(s)));
 }
 
+// On failure (out of memory) GetStringChars leaves an OutOfMemoryError pending and this returns
+// "". Callers check env->ExceptionCheck() and return to Java at once, so the error is thrown there.
 static std::string jstring_to_utf8(JNIEnv* env, jstring s) {
+    if (env->ExceptionCheck()) return std::string();
     jsize len = env->GetStringLength(s);
     const jchar* chars = env->GetStringChars(s, nullptr);
-    if (!chars) { env->ExceptionClear(); return std::string(); }  // out of memory: pass "" on
+    if (!chars) return std::string();
     std::string out = cactus_jni_utf8::utf16_to_utf8(reinterpret_cast<const char16_t*>(chars), static_cast<size_t>(len));
     env->ReleaseStringChars(s, chars);
     return out;
 }
 
-// A jstring argument as standard UTF-8; c_str() is null when the jstring is null.
+// A jstring argument as standard UTF-8; c_str() is null when the jstring is null. After building
+// these, an entry point checks env->ExceptionCheck() and returns if a conversion failed.
 class JStringUtf8 {
 public:
     JStringUtf8(JNIEnv* env, jstring s) : valid_(s != nullptr) {
@@ -76,15 +79,16 @@ static void token_callback_bridge(const char* token, uint32_t token_id, void* us
         attached = true;
     }
     if (!env) return;
-    ctx->last_token_id = token_id;
     deliver_token(env, ctx, ctx->decoder.push(token), token_id);
     if (attached) ctx->jvm->DetachCurrentThread();
 }
 
-// Called once generation has returned: an unfinished tail left at the end comes out as U+FFFD.
+// Called once generation has returned. Only when an unfinished tail is left (the output ended in
+// the middle of a character) is there one extra callback, carrying U+FFFD with token id 0: it is
+// not a generated token, so callers counting tokens should skip id 0 with an empty or U+FFFD text.
 static void finish_token_stream(JNIEnv* env, TokenCallbackContext* ctx) {
     if (!ctx || !ctx->decoder.has_pending()) return;
-    deliver_token(env, ctx, ctx->decoder.finish(), ctx->last_token_id);
+    deliver_token(env, ctx, ctx->decoder.finish(), 0);
 }
 
 static void log_callback_bridge(int level, const char* component, const char* message, void* user_data) {
@@ -116,6 +120,7 @@ Java_com_cactus_CactusJNI_nativeInit(JNIEnv* env, jobject, jstring modelPath, js
     const char* path = pathUtf8.c_str();
     JStringUtf8 corpusUtf8(env, corpusDir);
     const char* corpus = corpusUtf8.c_str();
+    if (env->ExceptionCheck()) return 0;
     jlong handle = reinterpret_cast<jlong>(cactus_init(path, corpus, cacheIndex == JNI_TRUE));
     return handle;
 }
@@ -146,6 +151,7 @@ Java_com_cactus_CactusJNI_nativeComplete(JNIEnv* env, jobject, jlong handle,
     const char* options = optionsUtf8.c_str();
     JStringUtf8 toolsUtf8(env, toolsJson);
     const char* tools = toolsUtf8.c_str();
+    if (env->ExceptionCheck()) return -1;
 
     jsize bufSize = env->GetArrayLength(responseBuffer);
     jbyte* buf = env->GetByteArrayElements(responseBuffer, nullptr);
@@ -194,6 +200,7 @@ Java_com_cactus_CactusJNI_nativePrefill(JNIEnv* env, jobject, jlong handle,
     const char* options = optionsUtf8.c_str();
     JStringUtf8 toolsUtf8(env, toolsJson);
     const char* tools = toolsUtf8.c_str();
+    if (env->ExceptionCheck()) return -1;
 
     jsize bufSize = env->GetArrayLength(responseBuffer);
     jbyte* buf = env->GetByteArrayElements(responseBuffer, nullptr);
@@ -223,6 +230,7 @@ Java_com_cactus_CactusJNI_nativeTokenize(JNIEnv* env, jobject, jlong handle,
                                           jstring text, jintArray tokenBuffer, jlongArray outTokenLen) {
     JStringUtf8 textStrUtf8(env, text);
     const char* textStr = textStrUtf8.c_str();
+    if (env->ExceptionCheck()) return -1;
     jsize bufLen = env->GetArrayLength(tokenBuffer);
     jint* tokens = env->GetIntArrayElements(tokenBuffer, nullptr);
     size_t tokenLen = 0;
@@ -281,6 +289,7 @@ Java_com_cactus_CactusJNI_nativeTranscribe(JNIEnv* env, jobject, jlong handle,
     const char* promptStr = promptStrUtf8.c_str();
     JStringUtf8 optionsUtf8(env, optionsJson);
     const char* options = optionsUtf8.c_str();
+    if (env->ExceptionCheck()) return -1;
 
     jsize bufSize = env->GetArrayLength(responseBuffer);
     jbyte* buf = env->GetByteArrayElements(responseBuffer, nullptr);
@@ -324,6 +333,7 @@ Java_com_cactus_CactusJNI_nativeStreamTranscribeStart(JNIEnv* env, jobject, jlon
                                                       jstring optionsJson) {
     JStringUtf8 optionsUtf8(env, optionsJson);
     const char* options = optionsUtf8.c_str();
+    if (env->ExceptionCheck()) return 0;
     cactus_stream_transcribe_t stream = cactus_stream_transcribe_start(
         reinterpret_cast<cactus_model_t>(handle), options);
     return reinterpret_cast<jlong>(stream);
@@ -373,6 +383,7 @@ Java_com_cactus_CactusJNI_nativeEmbed(JNIEnv* env, jobject, jlong handle,
                                        jlongArray outEmbeddingDim, jboolean normalize) {
     JStringUtf8 textStrUtf8(env, text);
     const char* textStr = textStrUtf8.c_str();
+    if (env->ExceptionCheck()) return -1;
     jsize bufSize = env->GetArrayLength(embeddingsBuffer);
     jfloat* buf = env->GetFloatArrayElements(embeddingsBuffer, nullptr);
     size_t embeddingDim = 0;
@@ -397,6 +408,7 @@ Java_com_cactus_CactusJNI_nativeImageEmbed(JNIEnv* env, jobject, jlong handle,
                                             jlongArray outEmbeddingDim) {
     JStringUtf8 pathUtf8(env, imagePath);
     const char* path = pathUtf8.c_str();
+    if (env->ExceptionCheck()) return -1;
     jsize bufSize = env->GetArrayLength(embeddingsBuffer);
     jfloat* buf = env->GetFloatArrayElements(embeddingsBuffer, nullptr);
     size_t embeddingDim = 0;
@@ -420,6 +432,7 @@ Java_com_cactus_CactusJNI_nativeAudioEmbed(JNIEnv* env, jobject, jlong handle,
                                             jlongArray outEmbeddingDim) {
     JStringUtf8 pathUtf8(env, audioPath);
     const char* path = pathUtf8.c_str();
+    if (env->ExceptionCheck()) return -1;
     jsize bufSize = env->GetArrayLength(embeddingsBuffer);
     jfloat* buf = env->GetFloatArrayElements(embeddingsBuffer, nullptr);
     size_t embeddingDim = 0;
@@ -442,6 +455,7 @@ Java_com_cactus_CactusJNI_nativeRagQuery(JNIEnv* env, jobject, jlong handle,
                                           jstring query, jbyteArray responseBuffer, jlong topK) {
     JStringUtf8 queryStrUtf8(env, query);
     const char* queryStr = queryStrUtf8.c_str();
+    if (env->ExceptionCheck()) return -1;
     jsize bufSize = env->GetArrayLength(responseBuffer);
     jbyte* buf = env->GetByteArrayElements(responseBuffer, nullptr);
 
@@ -460,6 +474,7 @@ JNIEXPORT jlong JNICALL
 Java_com_cactus_CactusJNI_nativeIndexInit(JNIEnv* env, jobject, jstring indexDir, jlong embeddingDim) {
     JStringUtf8 dirUtf8(env, indexDir);
     const char* dir = dirUtf8.c_str();
+    if (env->ExceptionCheck()) return 0;
     jlong handle = reinterpret_cast<jlong>(cactus_index_init(dir, static_cast<size_t>(embeddingDim)));
     return handle;
 }
@@ -487,12 +502,14 @@ Java_com_cactus_CactusJNI_nativeIndexAdd(JNIEnv* env, jobject, jlong handle,
         if (!docStrings[i]) break;
         docUtf8[i] = jstring_to_utf8(env, docStrings[i]);
         docPtrs[i] = docUtf8[i].c_str();
+        if (env->ExceptionCheck()) { env->DeleteLocalRef(docStrings[i]); break; }
 
         if (metadatas) {
             metaStrings[i] = static_cast<jstring>(env->GetObjectArrayElement(metadatas, i));
             if (!metaStrings[i]) { env->DeleteLocalRef(docStrings[i]); break; }
             metaUtf8[i] = jstring_to_utf8(env, metaStrings[i]);
             metaPtrs[i] = metaUtf8[i].c_str();
+            if (env->ExceptionCheck()) { env->DeleteLocalRef(docStrings[i]); env->DeleteLocalRef(metaStrings[i]); break; }
         } else {
             metaStrings[i] = nullptr;
             metaPtrs[i] = nullptr;
@@ -656,6 +673,7 @@ Java_com_cactus_CactusJNI_nativeIndexQuery(JNIEnv* env, jobject, jlong handle,
     jsize embCount = env->GetArrayLength(embeddings);
     JStringUtf8 optionsUtf8(env, optionsJson);
     const char* options = optionsUtf8.c_str();
+    if (env->ExceptionCheck()) return -1;
 
     const float** embPtrs = new const float*[embCount];
     jfloatArray* embArrays = new jfloatArray[embCount];
@@ -787,6 +805,7 @@ Java_com_cactus_CactusJNI_nativeSetTelemetryEnvironment(JNIEnv* env, jobject,
     const char* cache = cacheUtf8.c_str();
     JStringUtf8 verUtf8(env, version);
     const char* ver = verUtf8.c_str();
+    if (env->ExceptionCheck()) return;
     cactus_set_telemetry_environment(fw, cache, ver);
 }
 
@@ -798,6 +817,7 @@ Java_com_cactus_CactusJNI_nativeSetAppId(JNIEnv* env, jobject, jstring appId) {
     }
     JStringUtf8 idUtf8(env, appId);
     const char* id = idUtf8.c_str();
+    if (env->ExceptionCheck()) return;
     cactus_set_app_id(id);
 }
 
